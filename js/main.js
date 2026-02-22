@@ -108,8 +108,225 @@ function BlackboxLogViewer() {
         
         playbackRate = PLAYBACK_DEFAULT_RATE,
 
+        motorNoiseEnabled = true,
+        motorNoiseFieldIndexes = [],
+        motorNoiseController = null,
+        motorNoiseSupported = !!(window.AudioContext || window.webkitAudioContext),
+
         graphZoom = GRAPH_DEFAULT_ZOOM,
         lastGraphZoom = GRAPH_DEFAULT_ZOOM; // QuickZoom function.
+
+    function createMotorNoiseController() {
+        var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+
+        if (!AudioContextClass) {
+            return null;
+        }
+
+        var context = null,
+            outputGain = null,
+            rotorOsc = null,
+            rotorGain = null,
+            broadbandNoiseSource = null,
+            noiseFilter = null,
+            noiseGain = null,
+            running = false,
+            closed = false;
+
+        function ensureNodes() {
+            if (context) {
+                return;
+            }
+
+            context = new AudioContextClass();
+
+            outputGain = context.createGain();
+            outputGain.gain.value = 0;
+            outputGain.connect(context.destination);
+
+            rotorOsc = context.createOscillator();
+            rotorOsc.type = "sawtooth";
+            rotorOsc.frequency.value = 80;
+
+            rotorGain = context.createGain();
+            rotorGain.gain.value = 0;
+
+            rotorOsc.connect(rotorGain);
+            rotorGain.connect(outputGain);
+
+            var noiseBuffer = context.createBuffer(1, context.sampleRate * 2, context.sampleRate),
+                noiseData = noiseBuffer.getChannelData(0);
+
+            for (var i = 0; i < noiseData.length; i++) {
+                noiseData[i] = Math.random() * 2 - 1;
+            }
+
+            broadbandNoiseSource = context.createBufferSource();
+            broadbandNoiseSource.buffer = noiseBuffer;
+            broadbandNoiseSource.loop = true;
+
+            noiseFilter = context.createBiquadFilter();
+            noiseFilter.type = "bandpass";
+            noiseFilter.frequency.value = 250;
+            noiseFilter.Q.value = 0.7;
+
+            noiseGain = context.createGain();
+            noiseGain.gain.value = 0;
+
+            broadbandNoiseSource.connect(noiseFilter);
+            noiseFilter.connect(noiseGain);
+            noiseGain.connect(outputGain);
+
+            rotorOsc.start();
+            broadbandNoiseSource.start();
+        }
+
+        function start() {
+            ensureNodes();
+            running = true;
+
+            if (context && context.state === "suspended") {
+                context.resume().catch(function() {
+                    running = false;
+                });
+            }
+        }
+
+        function setThrottle(normalizedThrottle) {
+            if (!running || !context) {
+                return;
+            }
+
+            var now = context.currentTime,
+                clampedThrottle = Math.max(0, Math.min(1, normalizedThrottle)),
+                pitch = 90 + clampedThrottle * 360,
+                volume = 0.015 + clampedThrottle * 0.09;
+
+            rotorOsc.frequency.setTargetAtTime(pitch, now, 0.035);
+            rotorGain.gain.setTargetAtTime(volume * 0.65, now, 0.05);
+            noiseFilter.frequency.setTargetAtTime(220 + clampedThrottle * 700, now, 0.08);
+            noiseGain.gain.setTargetAtTime(volume * 0.35, now, 0.05);
+            outputGain.gain.setTargetAtTime(volume, now, 0.05);
+        }
+
+        function stop() {
+            if (!context) {
+                return;
+            }
+
+            running = false;
+
+            var now = context.currentTime;
+            outputGain.gain.cancelScheduledValues(now);
+            outputGain.gain.setTargetAtTime(0, now, 0.04);
+        }
+
+        return {
+            start: start,
+            stop: stop,
+            updateThrottle: setThrottle,
+            dispose: function() {
+                stop();
+
+                if (context && !closed) {
+                    closed = true;
+                    context.close().catch(function() {});
+                    context = null;
+                }
+            }
+        };
+    }
+
+    function updateMotorNoiseButtonIcon() {
+        var button = $(".log-motor-noise");
+
+        button.prop("disabled", !motorNoiseSupported);
+
+        if (!motorNoiseSupported) {
+            button.attr("title", "Motor noise is not supported by this browser/runtime");
+            $("span", button).attr("class", "glyphicon glyphicon-volume-off");
+            return;
+        }
+
+        button.attr("title", "Enable/disable simulated motor noise");
+        $("span", button).attr("class", motorNoiseEnabled ? "glyphicon glyphicon-volume-up" : "glyphicon glyphicon-volume-off");
+    }
+
+    function ensureMotorNoiseController() {
+        if (!motorNoiseController && motorNoiseSupported) {
+            motorNoiseController = createMotorNoiseController();
+        }
+
+        return motorNoiseController;
+    }
+
+    function updateMotorNoiseFieldIndexes() {
+        motorNoiseFieldIndexes = [];
+
+        if (!flightLog) {
+            return;
+        }
+
+        var fieldNames = flightLog.getMainFieldNames();
+
+        for (var i = 0; i < fieldNames.length; i++) {
+            if (/^motor\[[0-9]+\]$/.test(fieldNames[i])) {
+                motorNoiseFieldIndexes.push(i);
+            }
+        }
+    }
+
+    function getCurrentMotorThrottle() {
+        if (!flightLog || motorNoiseFieldIndexes.length === 0) {
+            return 0;
+        }
+
+        var frame = flightLog.getSmoothedFrameAtTime(currentBlackboxTime);
+
+        if (!frame) {
+            return 0;
+        }
+
+        var sysConfig = flightLog.getSysConfig(),
+            motorOutput = sysConfig && sysConfig.motorOutput,
+            motorOutputMin = motorOutput && motorOutput[0] != null ? motorOutput[0] : 1000,
+            motorOutputMax = motorOutput && motorOutput[1] != null ? motorOutput[1] : 2000,
+            motorOutputRange = Math.max(1, motorOutputMax - motorOutputMin),
+            total = 0,
+            sampleCount = 0;
+
+        for (var i = 0; i < motorNoiseFieldIndexes.length; i++) {
+            var motorValue = frame[motorNoiseFieldIndexes[i]];
+
+            if (motorValue == null || isNaN(motorValue)) {
+                continue;
+            }
+
+            total += Math.max(0, Math.min(1, (motorValue - motorOutputMin) / motorOutputRange));
+            sampleCount++;
+        }
+
+        return sampleCount > 0 ? total / sampleCount : 0;
+    }
+
+    function updateMotorNoise() {
+        if (!motorNoiseSupported) {
+            return;
+        }
+
+        var controller = ensureMotorNoiseController();
+
+        if (!controller) {
+            return;
+        }
+
+        if (motorNoiseEnabled && graphState == GRAPH_STATE_PLAY && hasLog && motorNoiseFieldIndexes.length > 0) {
+            controller.start();
+            controller.updateThrottle(getCurrentMotorThrottle());
+        } else {
+            controller.stop();
+        }
+    }
 
     function blackboxTimeFromVideoTime() {
         return (video.currentTime - videoOffset) * 1000000 + flightLog.getMinTime();
@@ -254,12 +471,16 @@ function BlackboxLogViewer() {
         
         if (graphState == GRAPH_STATE_PLAY) {
             lastRenderTime = now;
+
+            updateMotorNoise();
             
             seekBarRepaintRateLimited();
             
             animationFrameIsQueued = true;
             requestAnimationFrame(animationLoop);
         } else {
+            updateMotorNoise();
+
             seekBar.repaint();
             
             animationFrameIsQueued = false;
@@ -411,6 +632,8 @@ function BlackboxLogViewer() {
                 $("span", btnLogPlayPause).attr('class', 'glyphicon glyphicon-play');
             break;
         }
+
+        updateMotorNoise();
         
         invalidateGraph();
     }
@@ -576,6 +799,8 @@ function BlackboxLogViewer() {
         }
         
         renderSelectedLogInfo();
+        updateMotorNoiseFieldIndexes();
+        updateMotorNoise();
         
         updateCanvasSize();
         
@@ -639,6 +864,8 @@ function BlackboxLogViewer() {
                 (hasAnalyserFullscreen)?html.addClass("has-analyser-fullscreen"):html.removeClass("has-analyser-fullscreen");
                 graph.setAnalyser(hasAnalyserFullscreen);
             }
+
+            updateMotorNoise();
 
         };
     
@@ -1093,6 +1320,16 @@ function BlackboxLogViewer() {
             }            
         };  
         $(".log-play-pause").click(logPlayPause);
+
+        $(".log-motor-noise").click(function() {
+            if (!motorNoiseSupported) {
+                return;
+            }
+
+            motorNoiseEnabled = !motorNoiseEnabled;
+            updateMotorNoiseButtonIcon();
+            updateMotorNoise();
+        });
         
         var logSyncHere = function() {
             setVideoOffset(video.currentTime);
@@ -1900,6 +2137,14 @@ function BlackboxLogViewer() {
         });
         
         seekBar.onSeek = setCurrentBlackboxTime;
+
+        updateMotorNoiseButtonIcon();
+        $(window).on("unload", function() {
+            if (motorNoiseController) {
+                motorNoiseController.dispose();
+                motorNoiseController = null;
+            }
+        });
 
     });
 }
